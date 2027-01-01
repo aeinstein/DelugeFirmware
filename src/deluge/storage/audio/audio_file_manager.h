@@ -17,6 +17,7 @@
 
 #pragma once
 #include "definitions_cxx.hpp"
+#include "storage/audio/audio_file.h"
 #include "storage/audio/audio_file_vector.h"
 #include "storage/cluster/cluster.h"
 #include "storage/cluster/cluster_priority_queue.h"
@@ -165,6 +166,36 @@ public:
 	void thingBeginningLoading(ThingType newThingType);
 	void thingFinishedLoading();
 
+	/// Whether matches() returns true for the file at any of the places that audioFile's could be: a song can have its
+	/// own copies of its samples
+	static bool matchesFileOnCard(AudioFile& audioFile, auto matches) {
+		auto matchesPath = [&](String& path) {
+			FIL file;
+			if (path.isEmpty() || f_open(&file, path.get(), FA_READ) != FR_OK) {
+				return false;
+			}
+			bool const result = matches(file);
+			f_close(&file);
+			return result;
+		};
+		if (String* path = getUnsavedRecordingPath(audioFile)) {
+			return matchesPath(*path);
+		}
+		return matchesPath(audioFile.loadedFromAlternatePath) || matchesPath(audioFile.filePath);
+	}
+
+	/// For each AudioFile in use that changed() returns true for: stops anything more of it being loaded from the card,
+	/// and has anything that wants its file from now on load that afresh. Recordings that haven't been saved are left
+	void detachAudioFiles(auto changed) {
+		for (int32_t e = 0; e < audioFiles.getNumElements(); e++) {
+			auto* file = static_cast<AudioFile*>(audioFiles.getElement(e));
+			if (file->numReasonsToBeLoaded != 0 && getUnsavedRecordingPath(*file) == nullptr && changed(*file)) {
+				detachAudioFile(*file, e);
+				e--;
+			}
+		}
+	}
+
 	void setCardRead() { cardReadOnce = true; }
 	void setCardEjected() { cardEjected = true; }
 	// Whether loadAnyEnqueuedClusters() is able to read the card at all
@@ -251,6 +282,9 @@ private:
 	uint32_t clusterSizeAtBoot{0};
 
 	void cardReinserted();
+	/// Null if it isn't one
+	static String* getUnsavedRecordingPath(AudioFile& audioFile);
+	void detachAudioFile(AudioFile& audioFile, int32_t i);
 	int32_t readBytes(char* buffer, int32_t num, int32_t* byteIndexWithinCluster, Cluster** currentCluster,
 	                  uint32_t* currentClusterIndex, uint32_t fileSize, Sample* sample);
 	int32_t loadAiff(Sample* newSample, uint32_t fileSize, Cluster** currentCluster, uint32_t* currentClusterIndex);

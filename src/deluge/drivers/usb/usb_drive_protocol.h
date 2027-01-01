@@ -19,7 +19,7 @@
 
 // The parts of the USB drive (see usb_drive.h) that don't touch hardware, so the host specs cover them: USB mass
 // storage's Bulk-Only Transport (usbmassbulk_10.pdf from usb.org, "BOT" below), and the SCSI commands that go over it.
-// The drive is read-only: it says it's write-protected, and refuses any write a host tries anyway.
+// Everything's written to the card before the host's told so, so there's never anything left to flush.
 
 #include <algorithm>
 #include <array>
@@ -40,6 +40,43 @@ public:
 	/// 0 if there's no card, or it's stopped working
 	virtual uint32_t numSectors() = 0;
 	virtual bool read(uint32_t sector, uint32_t count, uint8_t* destination) = 0;
+	/// If not, the host's told it's write-protected
+	virtual bool writable() = 0;
+	virtual bool write(uint32_t sector, uint32_t count, uint8_t const* source) = 0;
+};
+
+/// Remembers which of the filesystem's clusters have been written to
+class WrittenClusters {
+public:
+	/// Needs (numClusters + 7) / 8 zeroed bytes. firstSector is the first cluster's
+	WrittenClusters(uint8_t* bits, uint32_t numClusters, uint32_t firstSector, uint32_t sectorsPerCluster)
+	    : bits_(bits), numClusters_(numClusters), firstSector_(firstSector), sectorsPerCluster_(sectorsPerCluster) {}
+
+	void mark(uint32_t sector, uint32_t count) {
+		if (count == 0 || sector + count <= firstSector_) {
+			return; // Before the clusters
+		}
+		uint32_t const last = (sector + count - 1 - firstSector_) / sectorsPerCluster_;
+		for (uint32_t i = index(std::max(sector, firstSector_)); i <= last && i < numClusters_; i++) {
+			bits_[i >> 3] |= 1 << (i & 7);
+		}
+	}
+	/// Whether the cluster that sector's in has been
+	[[nodiscard]] bool contains(uint32_t sector) const {
+		if (sector < firstSector_) {
+			return false;
+		}
+		uint32_t const i = index(sector);
+		return i < numClusters_ && ((bits_[i >> 3] >> (i & 7)) & 1);
+	}
+
+private:
+	[[nodiscard]] uint32_t index(uint32_t sector) const { return (sector - firstSector_) / sectorsPerCluster_; }
+
+	uint8_t* bits_;
+	uint32_t numClusters_;
+	uint32_t firstSector_;
+	uint32_t sectorsPerCluster_;
 };
 
 /// The two bulk endpoints. Everything waits until it's done, and returns false (or nullopt) if it never will be,
@@ -49,7 +86,7 @@ public:
 	virtual ~Port() = default;
 	/// A full packet's, at the speed we're connected at
 	[[nodiscard]] virtual size_t packetSize() const = 0;
-	/// Receives one packet, returning its length. The buffer must be 4-byte aligned, and have room for kMaxPacketSize
+	/// Receives one packet, returning its length. The buffer must be 4-byte aligned, and have room for a full one
 	/// whatever arrives
 	virtual std::optional<size_t> receive(uint8_t* packet) = 0;
 	/// Sends data as packets, the last of them short unless it's a whole number of them. 4-byte aligned
@@ -84,6 +121,7 @@ public:
 		std::array<uint8_t, 16> command;
 		std::copy_n(&packet_[15], command.size(), command.begin());
 
+		fromHostLeft_ = hostExpectsIn ? 0 : hostLength;
 		uint32_t transferred = 0;
 		std::optional<Status> status = execute(command, hostLength, hostExpectsIn, transferred);
 		if (!status) {
@@ -97,7 +135,9 @@ public:
 					return;
 				}
 			}
-			else if (!discard(hostLength - transferred)) {
+		}
+		while (fromHostLeft_ != 0) {
+			if (!receiveData(packet_.data())) {
 				return;
 			}
 		}
@@ -127,6 +167,8 @@ private:
 	static constexpr Sense kNoSense{0x00, 0x00, 0x00};
 	static constexpr Sense kNoMedium{0x02, 0x3A, 0x00};
 	static constexpr Sense kReadError{0x03, 0x11, 0x00};
+	static constexpr Sense kWriteError{0x03, 0x0C, 0x00};
+	static constexpr Sense kDataMissing{0x0B, 0x4B, 0x00};
 	static constexpr Sense kInvalidCommand{0x05, 0x20, 0x00};
 	static constexpr Sense kOutOfRange{0x05, 0x21, 0x00};
 	static constexpr Sense kInvalidField{0x05, 0x24, 0x00};
@@ -158,19 +200,15 @@ private:
 		return Status::FAILED;
 	}
 
-	// Takes and ignores data from the host
-	bool discard(uint32_t length) {
-		while (length != 0) {
-			std::optional<size_t> received = port_.receive(packet_.data());
-			if (!received) {
-				return false;
-			}
-			length -= std::min<uint32_t>(length, *received);
-			if (*received < port_.packetSize()) {
-				break; // A short packet ends it
-			}
+	// Receives a packet of the data that comes with a command
+	std::optional<size_t> receiveData(uint8_t* destination) {
+		std::optional<size_t> received = port_.receive(destination);
+		if (received) {
+			// A short packet ends it
+			fromHostLeft_ =
+			    *received < port_.packetSize() ? 0 : fromHostLeft_ - std::min<uint32_t>(fromHostLeft_, *received);
 		}
-		return true;
+		return received;
 	}
 
 	// Answers a command with a few bytes, cut to what the command had room for
@@ -222,6 +260,46 @@ private:
 		return Status::PASSED;
 	}
 
+	std::optional<Status> write(uint32_t sector, uint32_t count, uint32_t hostLength, bool hostExpectsIn,
+	                            uint32_t& transferred) {
+		uint32_t const available = medium_.numSectors();
+		if (available == 0) {
+			return fail(kNoMedium);
+		}
+		if (!medium_.writable()) {
+			return fail(kWriteProtected);
+		}
+		if (sector > available || count > available - sector) {
+			return fail(kOutOfRange);
+		}
+		if (count == 0) {
+			return Status::PASSED;
+		}
+		if (hostExpectsIn || count > hostLength / kSectorSize) {
+			return Status::PHASE_ERROR;
+		}
+		while (count != 0) {
+			uint32_t const now = std::min(count, bufferSectors_);
+			for (uint32_t filled = 0; filled < now * kSectorSize;) {
+				if (fromHostLeft_ == 0) {
+					return fail(kDataMissing); // And none of this part's written
+				}
+				std::optional<size_t> received = receiveData(buffer_ + filled);
+				if (!received) {
+					return std::nullopt;
+				}
+				filled += *received;
+			}
+			if (!medium_.write(sector, now, buffer_)) {
+				return fail(medium_.numSectors() == 0 ? kNoMedium : kWriteError);
+			}
+			transferred += now * kSectorSize;
+			sector += now;
+			count -= now;
+		}
+		return Status::PASSED;
+	}
+
 	std::optional<Status> execute(std::array<uint8_t, 16> const& command, uint32_t hostLength, bool hostExpectsIn,
 	                              uint32_t& transferred) {
 		alignas(4) std::array<uint8_t, 36> data{};
@@ -253,14 +331,14 @@ private:
 			std::memcpy(&data[8], "SynthstrDeluge SD card  1.0 ", 28);
 			return replyWith(36, readBE16(&command[3]));
 
-		case 0x1A:          // MODE SENSE (6)
-			data[0] = 3;    // Length after this
-			data[2] = 0x80; // Write-protected
+		case 0x1A:                                   // MODE SENSE (6)
+			data[0] = 3;                             // Length after this
+			data[2] = medium_.writable() ? 0 : 0x80; // Write-protected
 			return replyWith(4, command[4]);
 
 		case 0x5A: // MODE SENSE (10)
 			data[1] = 6;
-			data[3] = 0x80;
+			data[3] = medium_.writable() ? 0 : 0x80;
 			return replyWith(8, readBE16(&command[7]));
 
 		case 0x1B: // START STOP UNIT
@@ -297,6 +375,13 @@ private:
 		case 0xA8: // READ (12)
 			return read(readBE32(&command[2]), readBE32(&command[6]), hostLength, hostExpectsIn, transferred);
 
+		case 0x2A: // WRITE (10)
+		case 0x2E: // WRITE AND VERIFY (10)
+			return write(readBE32(&command[2]), readBE16(&command[7]), hostLength, hostExpectsIn, transferred);
+
+		case 0xAA: // WRITE (12)
+			return write(readBE32(&command[2]), readBE32(&command[6]), hostLength, hostExpectsIn, transferred);
+
 		case 0x2F: // VERIFY (10)
 			if (command[1] & 0b10) {
 				return fail(kInvalidField); // BYTCHK - comparing with data from the host
@@ -308,12 +393,9 @@ private:
 
 		case 0x04: // FORMAT UNIT
 		case 0x0A: // WRITE (6)
-		case 0x2A: // WRITE (10)
-		case 0x2E: // WRITE AND VERIFY (10)
 		case 0x41: // WRITE SAME (10)
 		case 0x42: // UNMAP
-		case 0xAA: // WRITE (12)
-			return fail(kWriteProtected);
+			return fail(medium_.writable() ? kInvalidCommand : kWriteProtected);
 
 		default:
 			return fail(kInvalidCommand);
@@ -325,6 +407,7 @@ private:
 	uint8_t* buffer_;
 	uint32_t bufferSectors_;
 	Sense sense_ = kNoSense;
+	uint32_t fromHostLeft_ = 0; // Of the data coming with the current command
 	bool ejectRequested_ = false;
 	bool ejected_ = false;
 	alignas(4) std::array<uint8_t, kMaxPacketSize> packet_{};

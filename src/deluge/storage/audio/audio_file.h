@@ -48,6 +48,8 @@ public:
 	String loadedFromAlternatePath; // We now need to store this, since "alternate" files can now just have the same
 	                                // filename (in special folder) as the original. So we need to remember which format
 	                                // the name took.
+	uint32_t firstSector{0};        // Where its file was on the card when loaded, or 0 if it wasn't loaded from one
+	bool detached{false}; // No longer in AudioFileManager::audioFiles, as its file's changed since it was loaded
 	int32_t numReasonsToBeLoaded{}; // This functionality should probably be merged between AudioFile and Cluster.
 
 	constexpr static bool isSample(const AudioFile* file) { return file->type == AudioFileType::SAMPLE; }

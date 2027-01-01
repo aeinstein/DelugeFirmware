@@ -22,6 +22,16 @@ struct FakeCard final : Medium {
 		}
 		return true;
 	}
+	bool canWrite = true;
+	std::vector<std::pair<uint32_t, Bytes>> written;
+	bool writable() override { return canWrite; }
+	bool write(uint32_t sector, uint32_t count, uint8_t const* source) override {
+		if (badSector >= sector && badSector - sector < count) {
+			return false;
+		}
+		written.emplace_back(sector, Bytes(source, source + count * kSectorSize));
+		return true;
+	}
 };
 
 struct FakePort final : Port {
@@ -82,6 +92,21 @@ struct Host {
 			data.insert(data.end(), port.toHost[i].begin(), port.toHost[i].end());
 		}
 		return data;
+	}
+	// Sends that much data along with the command, in full packets and then what's left. Each sector's filled with its
+	// number from the start
+	void writeCommand(Bytes const& command, uint32_t hostLength, uint32_t sent) {
+		port.fromHost.clear();
+		for (uint32_t at = 0; at < sent; at += port.fullPacket) {
+			port.fromHost.emplace_back(std::min<size_t>(port.fullPacket, sent - at),
+			                           static_cast<uint8_t>(at / kSectorSize));
+		}
+		this->command(command, hostLength, false);
+	}
+	static Bytes write10(uint32_t sector, uint16_t count) {
+		Bytes c = read10(sector, count);
+		c[0] = 0x2A;
+		return c;
 	}
 	Bytes csw() { return port.toHost.empty() ? Bytes{} : port.toHost.back(); }
 	int32_t status() { return csw().size() == 13 ? csw()[12] : -1; }
@@ -166,8 +191,12 @@ describe usb_drive_protocol("usb_drive_protocol", ${
 		expect(h.sense() == std::pair<int32_t, int32_t>{0, 0}).to_be_true();
 	});
 
-	it("says it's write-protected", _ {
+	it("says it's write-protected if it is", _ {
 		Host h;
+		expect(h.command({0x1A, 0, 0x3F, 0, 192, 0}, 192) == Bytes({3, 0, 0, 0})).to_be_true();
+		Bytes writable = h.command({0x5A, 0, 0x3F, 0, 0, 0, 0, 0, 192, 0}, 192);
+		expect(writable.size() == 8 && writable[3] == 0).to_be_true();
+		h.card.canWrite = false;
 		Bytes six = h.command({0x1A, 0, 0x3F, 0, 192, 0}, 192);
 		expect(six == Bytes({3, 0, 0x80, 0})).to_be_true();
 		expect(h.residue()).to_equal(188u);
@@ -175,8 +204,85 @@ describe usb_drive_protocol("usb_drive_protocol", ${
 		expect(ten.size() == 8 && ten[3] == 0x80).to_be_true();
 	});
 
-	it("takes the data of a write, then refuses it", _ {
+	it("writes across several buffers, at either speed", _ {
+		for (size_t packet : {64, 512}) {
+			Host h;
+			h.port.fullPacket = packet;
+			h.writeCommand(Host::write10(20, 10), 5120, 5120);
+			expect(h.status()).to_equal(0);
+			expect(h.residue()).to_equal(0u);
+			expect(h.port.fromHost.size()).to_equal(size_t{0});
+			uint32_t next = 20;
+			bool right = true;
+			for (auto const& [sector, data] : h.card.written) {
+				right = right && sector == next;
+				for (size_t i = 0; i < data.size(); i++) {
+					right = right && data[i] == next - 20 + i / 512;
+				}
+				next += data.size() / 512;
+			}
+			expect(right && next == 30).to_be_true();
+		}
+	});
+
+	it("writes the last sector but nothing past it", _ {
 		Host h;
+		h.writeCommand(Host::write10(999, 1), 512, 512);
+		expect(h.status()).to_equal(0);
+		h.writeCommand(Host::write10(999, 2), 1024, 1024);
+		expect(h.status()).to_equal(1);
+		expect(h.residue()).to_equal(1024u);
+		expect(h.port.fromHost.size()).to_equal(size_t{0});
+		expect(h.card.written.size()).to_equal(size_t{1});
+		expect(h.sense() == std::pair<int32_t, int32_t>{5, 0x21}).to_be_true();
+	});
+
+	it("takes the rest of the data when the card fails part way through a write", _ {
+		Host h;
+		h.card.badSector = 5;
+		h.writeCommand(Host::write10(0, 12), 6144, 6144);
+		expect(h.status()).to_equal(1);
+		expect(h.residue()).to_equal(4096u);
+		expect(h.port.fromHost.size()).to_equal(size_t{0});
+		expect(h.card.written.size()).to_equal(size_t{1});
+		expect(h.sense() == std::pair<int32_t, int32_t>{3, 0x0C}).to_be_true();
+	});
+
+	it("doesn't write a part it didn't get all of", _ {
+		Host h;
+		h.writeCommand(Host::write10(0, 8), 4096, 2048 + 100);
+		expect(h.status()).to_equal(1);
+		expect(h.residue()).to_equal(2048u);
+		expect(h.card.written.size() == 1 && h.card.written[0].second.size() == 2048).to_be_true();
+		expect(h.sense() == std::pair<int32_t, int32_t>{0x0B, 0x4B}).to_be_true();
+	});
+
+	it("won't write when the host isn't sending enough", _ {
+		Host h;
+		h.writeCommand(Host::write10(0, 2), 512, 512);
+		expect(h.status()).to_equal(2);
+		expect(h.card.written.size()).to_equal(size_t{0});
+		expect(h.port.fromHost.size()).to_equal(size_t{0});
+	});
+
+	it("remembers which clusters were written", _ {
+		uint8_t bits[2] = {};
+		WrittenClusters written(bits, 10, 100, 8);
+		written.mark(90, 10);
+		written.mark(0, 50);
+		expect(bits[0] == 0 && bits[1] == 0).to_be_true();
+		written.mark(95, 6);
+		expect(written.contains(100) && written.contains(107) && !written.contains(108)).to_be_true();
+		written.mark(123, 2);
+		expect(!written.contains(115) && written.contains(116) && written.contains(124) && !written.contains(132)).to_be_true();
+		written.mark(172, 1000);
+		expect(written.contains(172) && !written.contains(171) && !written.contains(180) && !written.contains(99)).to_be_true();
+		expect(bits[1]).to_equal(uint8_t{0b10});
+	});
+
+	it("takes the data of a write, then refuses it if it's write-protected", _ {
+		Host h;
+		h.card.canWrite = false;
 		for (int32_t i = 0; i < 8; i++) {
 			h.port.fromHost.emplace_back(64);
 		}
@@ -190,6 +296,7 @@ describe usb_drive_protocol("usb_drive_protocol", ${
 
 	it("takes the data of a write at high speed, up to a short packet", _ {
 		Host h;
+		h.card.canWrite = false;
 		h.port.fullPacket = 512;
 		h.port.fromHost.emplace_back(512);
 		h.port.fromHost.emplace_back(100);

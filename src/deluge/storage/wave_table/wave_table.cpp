@@ -147,6 +147,7 @@ PLACE_SDRAM_TEXT Error WaveTable::setup(Sample* sample, int32_t rawFileCycleSize
 	if (sample) {
 		filePath.set(&sample->filePath);
 		loadedFromAlternatePath.set(&sample->loadedFromAlternatePath);
+		firstSector = sample->clusters.getElement(0)->sdAddress;
 
 		rawFileCycleSize = sample->waveTableCycleSize;
 		numChannels = sample->numChannels;
