@@ -540,6 +540,9 @@ bool AudioFile::mayBeStolen(void* thingNotToStealFrom) {
 
 void AudioFile::steal(char const* errorCode) {
 	// The destructor is about to be called too, so we don't have to do too much.
+	if (detached) {
+		return;
+	}
 
 	int32_t i = audioFileManager.audioFiles.searchForExactObject(this);
 	if (i < 0) {

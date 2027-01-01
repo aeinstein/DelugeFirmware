@@ -20,12 +20,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Shares the SD card with a computer as a (for now read-only) USB drive.
+// Shares the SD card with a computer as a USB drive.
 //
 // A computer and the Deluge can't both use the card's filesystem at once: each keeps parts of it in memory, and neither
 // would know what the other had changed. So while it's shared the Deluge does nothing else - run() doesn't return until
 // it's over. To the computer, the Deluge disconnects and comes back as USB MIDI (which stays silent) and a drive, then
 // does the same again to go back to normal. Outside of run(), nothing about our USB connection is any different.
+//
+// If the computer's written to the card, run() finishes by treating it as one that's just been inserted, so that
+// nothing the Deluge remembered about it is used any more.
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,7 +48,7 @@ bool usbDriveClassRequest(uint16_t type, uint16_t value, uint16_t index, uint16_
 namespace deluge::usb_drive {
 
 /// Shares the card until the computer ejects it or is unplugged, the user presses BACK or SELECT
-/// (twice, if the computer's still using it), or the card's removed.
+/// (twice, if the computer's still using it, and not while it's writing), or the card's removed.
 /// If it can't be shared, says why and returns straight away. Call from the UI, not while the card's in use
 void run();
 

@@ -111,6 +111,25 @@ PLACE_SDRAM_TEXT void AudioFileManager::init() {
 	clusterSizeAtBoot = Cluster::size;
 }
 
+namespace {
+/// Whether all of a Sample's file is still at the addresses we got when loading it
+bool isWhereItWas(Sample& sample, FIL const& file) {
+	int32_t const numClusters =
+	    std::min<int32_t>((file.obj.objsize + Cluster::size - 1) / Cluster::size, sample.clusters.getNumElements());
+	uint32_t sdCluster = file.obj.sclust;
+	for (int32_t c = 0; c < numClusters; c++) {
+		if (sdCluster < 2 || sdCluster >= fileSystem.n_fatent
+		    || clst2sect(&fileSystem, sdCluster) != sample.clusters.getElement(c)->sdAddress) {
+			return false;
+		}
+		if (c + 1 < numClusters) {
+			sdCluster = get_fat_from_fs(&fileSystem, sdCluster);
+		}
+	}
+	return numClusters != 0;
+}
+} // namespace
+
 void AudioFileManager::cardReinserted() {
 
 	cardDisabled = false;
@@ -179,30 +198,12 @@ clusterSizeChangedButItsOk:
 			else {
 				if (thisAudioFile->type == AudioFileType::SAMPLE) {
 					// Check the Sample's file still exists
-					FIL sampleFile;
-					char const* filePath = ((Sample*)thisAudioFile)->tempFilePathForRecording.get();
-					if (!*filePath) {
-						filePath = thisAudioFile->filePath.get();
-					}
-
-					FRESULT result = f_open(&sampleFile, filePath, FA_READ);
-					if (result != FR_OK) {
-						D_PRINTLN("couldn't open file");
-						((Sample*)thisAudioFile)->markAsUnloadable();
-						continue;
-					}
-
-					uint32_t firstSector = clst2sect(&fileSystem, sampleFile.obj.sclust);
-
-					f_close(&sampleFile);
-
-					// If address of first sector remained unchanged, we can be sure enough that the file hasn't been
-					// changed
-					if (firstSector == ((Sample*)thisAudioFile)->clusters.getElement(0)->sdAddress) {}
-
-					// Otherwise
-					else {
-						((Sample*)thisAudioFile)->markAsUnloadable();
+					// If the addresses of its clusters remained unchanged, we can be sure enough that the file hasn't
+					// been changed
+					auto* sample = static_cast<Sample*>(thisAudioFile);
+					if (!matchesFileOnCard(*sample, [&](FIL const& file) { return isWhereItWas(*sample, file); })) {
+						D_PRINTLN("file gone or changed");
+						sample->markAsUnloadable();
 						continue;
 					}
 
@@ -438,7 +439,28 @@ bool AudioFileManager::tryToDeleteAudioFileFromMemoryIfItExists(char const* file
 	return true; // We're fine - it got deleted
 }
 
+String* AudioFileManager::getUnsavedRecordingPath(AudioFile& audioFile) {
+	if (!AudioFile::isSample(&audioFile)) {
+		return nullptr;
+	}
+	String& path = static_cast<Sample&>(audioFile).tempFilePathForRecording;
+	return path.isEmpty() ? nullptr : &path;
+}
+
+void AudioFileManager::detachAudioFile(AudioFile& audioFile, int32_t i) {
+	audioFiles.removeElement(i);
+	audioFile.detached = true;
+	if (AudioFile::isSample(&audioFile)) {
+		static_cast<Sample&>(audioFile).markAsUnloadable();
+	}
+}
+
 void AudioFileManager::deleteUnusedAudioFileFromMemoryIndexUnknown(AudioFile& audioFile) {
+	if (audioFile.detached) {
+		audioFile.~AudioFile();
+		delugeDealloc(&audioFile);
+		return;
+	}
 	int32_t i = audioFiles.searchForExactObject(&audioFile);
 	if (i < 0) {
 #if ALPHA_OR_BETA_VERSION
@@ -870,6 +892,7 @@ ramError:
 
 	audioFile->filePath.set(&filePath);
 	audioFile->loadedFromAlternatePath.set(&usingAlternateLocation);
+	audioFile->firstSector = clst2sect(&fileSystem, effectiveFilePointer.sclust);
 
 	reader->currentClusterIndex = -1;
 	reader->audioFile = audioFile;

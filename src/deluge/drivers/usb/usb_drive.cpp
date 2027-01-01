@@ -31,8 +31,11 @@
 #include "hid/display/oled.h"
 #include "hid/matrix/matrix_driver.h"
 #include "io/midi/midi_engine.h"
+#include "memory/memory_allocator_interface.h"
+#include "model/sample/sample.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "storage/audio/audio_file_manager.h"
 #include "storage/storage_manager.h"
 #include <cstring>
 #include <utility>
@@ -50,7 +53,10 @@ extern "C" {
 #include "fatfs/diskio.h"
 
 extern volatile uint32_t usbLock;
+DWORD get_fat_from_fs(FATFS* fs, DWORD clst);
+LBA_t clst2sect(FATFS* fs, DWORD clst);
 DRESULT disk_read_without_streaming_first(BYTE pdrv, BYTE* buff, DWORD sector, UINT count);
+extern BYTE diskStatus;
 extern uint8_t usbCurrentlyInitialized;
 extern uint16_t g_usb_usbmode;
 extern uint16_t g_usb_peri_connected;
@@ -97,6 +103,8 @@ constexpr uint32_t kUnpluggedTicks = DELUGE_CLOCKS_PER * 3;
 constexpr uint32_t kDetachedTicks = DELUGE_CLOCKS_PER / 4;
 // How long the user has to confirm that they want to end it without ejecting
 constexpr uint32_t kConfirmTicks = DELUGE_CLOCKS_PER * 5;
+// How long after the host's last write we take it that there are no more coming
+constexpr uint32_t kWritingTicks = DELUGE_CLOCKS_PER * 2;
 // How long a host that's agreed to high speed has to set us up before we take it that the connection's not good enough
 // for that. It takes a fraction of a second
 constexpr uint32_t kHighSpeedTicks = DELUGE_CLOCKS_PER * 5;
@@ -141,6 +149,11 @@ void showSharing() {
 void showConfirmation() {
 	showText(L10n::STRING_FOR_USB_DRIVE_CONFIRM_END,
 	         {L10n::STRING_FOR_USB_DRIVE_NOT_EJECTED, L10n::STRING_FOR_USB_DRIVE_CONFIRM_END});
+}
+
+void showStillWriting() {
+	showText(L10n::STRING_FOR_USB_DRIVE_STILL_WRITING,
+	         {L10n::STRING_FOR_USB_DRIVE_STILL_WRITING, L10n::STRING_FOR_USB_DRIVE_HOW_TO_END});
 }
 
 /// The buttons and display, without any of the UI behind them
@@ -207,6 +220,9 @@ private:
 
 class Card final : public Medium {
 public:
+	/// written is null if the card's not to be written to
+	explicit Card(WrittenClusters* written) : written_(written) {}
+
 	uint32_t numSectors() override {
 		unsigned long sectors = 0;
 		if (!StorageManager::checkSDInitialized() || sd_get_size(SD_PORT, &sectors, nullptr) != SD_OK) {
@@ -217,13 +233,29 @@ public:
 	bool read(uint32_t sector, uint32_t count, uint8_t* destination) override {
 		return disk_read_without_streaming_first(SD_PORT, destination, sector, count) == RES_OK;
 	}
+	bool writable() override { return written_ != nullptr; }
+	bool write(uint32_t sector, uint32_t count, uint8_t const* source) override {
+		written_->mark(sector, count); // Even if it fails, as it could have done some of it
+		anyWritten_ = true;
+		bool const success = disk_write(SD_PORT, source, sector, count) == RES_OK;
+		lastWritten_ = getSystemTicks();
+		return success;
+	}
+
+	[[nodiscard]] bool anyWritten() const { return anyWritten_; }
+	[[nodiscard]] bool beingWritten() const { return anyWritten_ && !ticksPassed(lastWritten_, kWritingTicks); }
+
+private:
+	WrittenClusters* written_;
+	bool anyWritten_ = false;
+	uint32_t lastWritten_ = 0;
 };
 
 /// The bulk pipes, polled through CFIFO. Nothing else runs while the card's shared, so we can simply wait for each
 /// packet - which keeps this clear of the driver's interrupt and transfer code, all of it cut down to suit MIDI
 class BulkPipes final : public Port {
 public:
-	explicit BulkPipes(FrontPanel& panel) : panel_(panel) {}
+	BulkPipes(FrontPanel& panel, Card const& card) : panel_(panel), card_(card) {}
 
 	/// Everything until the next begin() is abandoned if the connection changes
 	void begin() { connection_ = connectionCount; }
@@ -233,17 +265,23 @@ public:
 		usb_cstd_usb_task();
 		panel_.service();
 
-		if (confirming_ && ticksPassed(confirmingSince_, kConfirmTicks)) {
-			confirming_ = false;
+		if (messageShowing_ && ticksPassed(messageSince_, kConfirmTicks)) {
+			messageShowing_ = confirming_ = false;
 			showSharing();
 		}
 		if (panel_.takeButtonUse()) {
-			if (confirming_ || !g_usb_peri_connected) { // With no computer there's nothing to interrupt
+			if (g_usb_peri_connected && card_.beingWritten()) {
+				confirming_ = false;
+				messageShowing_ = true;
+				messageSince_ = getSystemTicks();
+				showStillWriting();
+			}
+			else if (confirming_ || !g_usb_peri_connected) { // With no computer there's nothing to interrupt
 				end_ = End::BUTTON;
 			}
 			else {
-				confirming_ = true;
-				confirmingSince_ = getSystemTicks();
+				messageShowing_ = confirming_ = true;
+				messageSince_ = getSystemTicks();
 				showConfirmation();
 			}
 		}
@@ -275,7 +313,7 @@ public:
 			if (!(fifo & USB_FRDY)) {
 				continue;
 			}
-			size_t const length = std::min<size_t>(fifo & USB_DTLN, kMaxPacketSize);
+			size_t const length = std::min<size_t>(fifo & USB_DTLN, packetSize());
 			if (length == 0) {
 				hw_usb_set_bclr(USB_NULL, USB_CUSE);
 			}
@@ -391,9 +429,11 @@ private:
 	}
 
 	FrontPanel& panel_;
+	Card const& card_;
 	End end_ = End::NOT_YET;
+	bool messageShowing_ = false; // Instead of the usual one
 	bool confirming_ = false;
-	uint32_t confirmingSince_ = 0;
+	uint32_t messageSince_ = 0;
 	uint32_t connection_ = 0;
 	bool everConnected_ = false;
 	uint16_t lastFrame_ = 0;
@@ -437,6 +477,58 @@ void silenceEverything() {
 	std::memset(getTxBufferStart(), 0, (uint32_t)getTxBufferEnd() - (uint32_t)getTxBufferStart());
 }
 
+/// Whether a file starts where it did, with nothing in it written to
+bool isFileUnchanged(FIL const& file, uint32_t firstSector, WrittenClusters const& written) {
+	uint32_t const clusterBytes = fileSystem.csize * 512;
+	uint32_t const numClusters = (file.obj.objsize + clusterBytes - 1) / clusterBytes;
+	uint32_t cluster = file.obj.sclust;
+	for (uint32_t c = 0; c < numClusters; c++) {
+		if (cluster < 2 || cluster >= fileSystem.n_fatent) {
+			return false;
+		}
+		uint32_t const sector = clst2sect(&fileSystem, cluster);
+		if ((c == 0 && sector != firstSector) || written.contains(sector)) {
+			return false;
+		}
+		cluster = get_fat_from_fs(&fileSystem, cluster);
+	}
+	return numClusters != 0;
+}
+
+// Nothing the Deluge remembers about what's where on the card can be used any more
+void forgetCard(WrittenClusters const& written) {
+	// Any Samples still in use whose files have been written over. Their song, if it's loaded again, will then get
+	// what's there now
+	audioFileManager.detachAudioFiles([&](AudioFile& file) {
+		if (!AudioFile::isSample(&file)) {
+			return false;
+		}
+		auto& clusters = static_cast<Sample&>(file).clusters;
+		for (int32_t c = 0; c < clusters.getNumElements(); c++) {
+			if (written.contains(clusters.getElement(c)->sdAddress)) {
+				return true;
+			}
+		}
+		return false;
+	});
+
+	// Then as if the card had been taken out and put back. If this fails, it's tried again until it works
+	audioFileManager.setCardEjected(); // Nothing's loaded from the card until that's been done
+	diskStatus |= STA_NOINIT;
+	if (Error error = StorageManager::initSD(); error != Error::NONE) {
+		display->displayError(error);
+		return;
+	}
+	// And any whose files turned out to have gone or moved. WaveTables are entirely in memory, so carry on working
+	audioFileManager.detachAudioFiles([&](AudioFile& file) {
+		if (AudioFile::isSample(&file)) {
+			return static_cast<Sample&>(file).unloadable;
+		}
+		return !AudioFileManager::matchesFileOnCard(
+		    file, [&](FIL const& onCard) { return isFileUnchanged(onCard, file.firstSector, written); });
+	});
+}
+
 } // namespace
 
 void deluge::usb_drive::run() {
@@ -456,6 +548,19 @@ void deluge::usb_drive::run() {
 		return;
 	}
 
+	// Without this, or if the card's locked or has no filesystem we know, it's read-only
+	void* writtenBits = nullptr;
+	if (fileSystem.fs_type != 0 && !(disk_status(SD_PORT) & STA_PROTECT)) {
+		uint32_t const size = (fileSystem.n_fatent + 7) / 8;
+		writtenBits = allocLowSpeed(size);
+		if (writtenBits != nullptr) {
+			std::memset(writtenBits, 0, size);
+		}
+	}
+	// FatFs's count of clusters includes two that don't exist
+	WrittenClusters written(static_cast<uint8_t*>(writtenBits), fileSystem.n_fatent - 2, fileSystem.database,
+	                        fileSystem.csize);
+
 	silenceEverything();
 
 	// These keep everything else off the card and the USB port. Waiting for the card becomes plain waiting, too, rather
@@ -468,8 +573,8 @@ void deluge::usb_drive::run() {
 	FrontPanel panel;
 	reconnectAs(true, true, panel);
 
-	Card card;
-	BulkPipes pipes(panel);
+	Card card(writtenBits != nullptr ? &written : nullptr);
+	BulkPipes pipes(panel, card);
 	Drive drive(card, pipes, sectorBuffer, kBufferSectors);
 	bool tryingHighSpeed = true;
 	uint32_t lastNotWaiting = getSystemTicks();
@@ -500,7 +605,12 @@ void deluge::usb_drive::run() {
 	panel.handBack();
 	ignoreForStats(); // Or the scheduler would think this task always takes this long
 
-	// The host can't have changed anything, so what the Deluge knows about the card still holds
+	if (card.anyWritten()) {
+		forgetCard(written);
+	}
+	if (writtenBits != nullptr) {
+		delugeDealloc(writtenBits);
+	}
 	if (pipes.end() == End::CARD_REMOVED) {
 		display->displayError(Error::SD_CARD_NOT_PRESENT);
 	}
